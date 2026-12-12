@@ -2237,6 +2237,7 @@ UI_SCALE_BOOTSTRAP = {
 # and nothing the loader applied can overwrite it, since it runs after `persist_load`.
 # `@UI@` becomes the app's UI crate ident, like the recipes above.
 PERSIST_AFTER_LOAD = {
+    "effectcraft": "            // Android safety: keep a recovery sentinel and offer the last snapshot after an unexpected kill.\n            inner.session.autosave.background = true;\n            if let Some(recovery) = inner.session.begin_recovery() {\n                inner.offer_recovery(recovery);\n            }\n",
     "wordcraft": "            inner.start_screen();\n",
     "gridcraft": "            inner.open_backstage(@UI@::backstage::Page::Home);\n",
     "deckcraft": "            inner.open_backstage(@UI@::backstage::Page::Home);\n",
@@ -2319,12 +2320,51 @@ PERSIST_METHODS = r'''
         }
         self.persist_last = Some(now);
         persist_save(&mut self.inner, &dir);
+        self.project_autosave_tick(now);
+    }
+
+    /// Keep a short-interval recovery snapshot for Android. This is separate from the user's
+    /// desktop auto-save preference: it protects unsaved work when Android kills the process in
+    /// the background, while the project is still saved to the normal project path by the user.
+    fn project_autosave_tick(&mut self, now: std::time::Instant) {
+        if self.project_autosave_last.is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(10)) {
+            return;
+        }
+        self.project_autosave_last = Some(now);
+        let session = &mut self.inner.session;
+        if !session.is_dirty()
+            || session.autosave.pending.is_some()
+            || session.autosave.saved_revision == Some(session.revision)
+            || (session.path.is_none()
+                && session.prefs.auto_save.location != "custom"
+                && session.default_autosave_root().is_none()
+                && session.autosave_folder_override.is_none())
+        {
+            return;
+        }
+        match session.autosave_now() {
+            Ok(path) => log::info!("Android recovery snapshot saved: {path}"),
+            Err(error) => log::warn!("Android recovery snapshot failed: {error}"),
+        }
     }
 
     /// Save now: the window lost focus (the app is being backgrounded) or it is exiting.
     fn persist_now(&mut self) {
         if let Some(dir) = self.persist.clone() {
             persist_save(&mut self.inner, &dir);
+        }
+        let session = &mut self.inner.session;
+        if session.is_dirty()
+            && session.autosave.pending.is_none()
+            && session.autosave.saved_revision != Some(session.revision)
+            && (session.path.is_some()
+                || session.prefs.auto_save.location == "custom"
+                || session.default_autosave_root().is_some()
+                || session.autosave_folder_override.is_some())
+        {
+            if let Err(error) = session.autosave_now() {
+                log::warn!("Android recovery snapshot on background failed: {error}");
+            }
         }
     }
 '''
@@ -2428,7 +2468,7 @@ fn persist_save(inner: &mut {app_type}, dir: &std::path::Path) {{
 {_save}
 }}
 '''
-    persist_fields = "\n    persist: Option<std::path::PathBuf>,\n    persist_last: Option<std::time::Instant>,"
+    persist_fields = "\n    persist: Option<std::path::PathBuf>,\n    persist_last: Option<std::time::Instant>,\n    project_autosave_last: Option<std::time::Instant>,"
     # Open a launch on the app's own homepage (see PERSIST_AFTER_LOAD); runs after `persist_load`.
     _after = PERSIST_AFTER_LOAD.get(app, "").replace("@UI@", ui_ident)
     _bootstrap = UI_SCALE_BOOTSTRAP.get(app)
@@ -2461,7 +2501,7 @@ fn persist_save(inner: &mut {app_type}, dir: &std::path::Path) {{
             "        "
         )
     persist_new_body = _bootstrap_body
-    persist_new_init = ", persist, persist_last: None"
+    persist_new_init = ", persist, persist_last: None, project_autosave_last: None"
     persist_methods = PERSIST_METHODS
     persist_logic = "        self.persist_tick();\n"
     persist_hook = PERSIST_HOOK
