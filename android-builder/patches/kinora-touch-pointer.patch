@@ -152,9 +152,9 @@
          }
 --- /dev/null
 +++ b/crates/ui-egui/src/virtual_pointer.rs
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,456 @@
 +//! Touch-driven virtual mouse pointer for Android and touch-first displays.
-+use egui::{Align2, Color32, Event, FontId, Id, LayerId, Order, PointerButton, Pos2, Rect, Shape, Stroke, Ui, pos2, vec2};
++use egui::{Align2, Color32, Event, FontId, Id, LayerId, Order, PointerButton, Pos2, Rect, Shape, Stroke, TouchId, Ui, pos2, vec2};
 +use serde::{Deserialize, Serialize};
 +
 +#[derive(Clone, Debug, Serialize, Deserialize)]
@@ -213,6 +213,21 @@
 +    pub click_flash_until: f64,
 +    #[serde(skip)]
 +    pub pending_button: u8,
++    // Temporary diagnostics: populated only when debug_coordinates is enabled.
++    #[serde(skip)]
++    pub diagnostic_raw_touch: Option<[f32; 2]>,
++    #[serde(skip)]
++    pub diagnostic_injected_click_pos: Option<[f32; 2]>,
++    #[serde(skip)]
++    pub diagnostic_screen_rect: Option<[f32; 4]>,
++    #[serde(skip)]
++    pub diagnostic_native_pixels_per_point: f32,
++    #[serde(skip)]
++    pub active_touch_id: Option<TouchId>,
++    #[serde(skip)]
++    pub last_content_rect: Option<[f32; 4]>,
++    #[serde(skip)]
++    pub last_ui_scale: f32,
 +}
 +
 +fn default_pos() -> [f32; 2] {
@@ -276,6 +291,13 @@
 +            last_click_time: 0.0,
 +            click_flash_until: 0.0,
 +            pending_button: 0,
++            diagnostic_raw_touch: None,
++            diagnostic_injected_click_pos: None,
++            diagnostic_screen_rect: None,
++            diagnostic_native_pixels_per_point: 1.0,
++            active_touch_id: None,
++            last_content_rect: None,
++            last_ui_scale: 1.0,
 +        }
 +    }
 +}
@@ -298,7 +320,45 @@
 +}
 +
 +fn clamp_pos(state: &VirtualPointerState, p: Pos2, bounds: Rect) -> Pos2 {
++    if !bounds.is_positive() {
++        return bounds.min;
++    }
++    let p = if p.x.is_finite() && p.y.is_finite() { p } else { bounds.center() };
 +    if state.keep_in_bounds { p.clamp(bounds.min + vec2(4.0, 4.0), bounds.max - vec2(4.0, 4.0)) } else { p }
++}
++
++fn viewport_scale(raw: &egui::RawInput) -> f32 {
++    raw.viewports
++        .get(&raw.viewport_id)
++        .and_then(|viewport| viewport.native_pixels_per_point)
++        .filter(|value| value.is_finite() && *value > 0.0)
++        .unwrap_or(1.0)
++}
++
++fn sync_viewport(state: &mut VirtualPointerState, bounds: Rect, ui_scale: f32) {
++    if !bounds.is_positive() {
++        return;
++    }
++    let next = [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y];
++    if let Some(previous) = state.last_content_rect {
++        let old = Rect::from_min_max(pos2(previous[0], previous[1]), pos2(previous[2], previous[3]));
++        let scale_changed = (state.last_ui_scale - ui_scale).abs() > f32::EPSILON;
++        let rect_changed = old != bounds;
++        if (scale_changed || rect_changed) && old.is_positive() {
++            let old_size = old.size();
++            let normalized = (Pos2::new(state.pos[0], state.pos[1]) - old.min) / old_size;
++            let normalized = vec2(normalized.x.clamp(0.0, 1.0), normalized.y.clamp(0.0, 1.0));
++            let projected = bounds.min + normalized * bounds.size();
++            state.pos = [projected.x, projected.y];
++        }
++    } else {
++        let center = bounds.center();
++        state.pos = [center.x, center.y];
++    }
++    let projected = clamp_pos(state, Pos2::new(state.pos[0], state.pos[1]), bounds);
++    state.pos = [projected.x, projected.y];
++    state.last_content_rect = Some(next);
++    state.last_ui_scale = if ui_scale.is_finite() && ui_scale > 0.0 { ui_scale } else { 1.0 };
 +}
 +
 +fn push_click(events: &mut Vec<Event>, pos: Pos2, button: PointerButton) {
@@ -312,76 +372,97 @@
 +    if !state.enabled {
 +        return;
 +    }
++    let bounds = raw.screen_rect.unwrap_or(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0)));
++    if !bounds.is_positive() {
++        return;
++    }
++    sync_viewport(state, bounds, state.last_ui_scale);
++    if state.debug_coordinates {
++        state.diagnostic_raw_touch = None;
++        state.diagnostic_injected_click_pos = None;
++        state.diagnostic_screen_rect = raw.screen_rect.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
++        state.diagnostic_native_pixels_per_point = viewport_scale(raw);
++    }
 +    if state.pending_button != 0 {
 +        let button = if state.pending_button == 2 { PointerButton::Secondary } else { PointerButton::Primary };
-+        push_click(&mut raw.events, Pos2::new(state.pos[0], state.pos[1]), button);
++        let click_pos = clamp_pos(state, Pos2::new(state.pos[0], state.pos[1]), bounds);
++        state.pos = [click_pos.x, click_pos.y];
++        if state.debug_coordinates {
++            state.diagnostic_injected_click_pos = Some([click_pos.x, click_pos.y]);
++        }
++        push_click(&mut raw.events, click_pos, button);
 +        state.pending_button = 0;
 +        state.click_flash_until = raw.time.unwrap_or(0.0) + 0.18;
 +    }
-+    let bounds = raw.screen_rect.unwrap_or(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0)));
-+    let touch_count = raw.events.iter().filter(|event| matches!(event, Event::Touch { .. })).count();
-+    if touch_count > 1 {
++    let touch_ids: Vec<TouchId> = raw.events.iter().filter_map(|event| match event {
++        Event::Touch { id, .. } => Some(*id),
++        _ => None,
++    }).fold(Vec::new(), |mut ids, id| {
++        if !ids.contains(&id) { ids.push(id); }
++        ids
++    });
++    if touch_ids.len() > 1 {
++        state.active_touch_id = None;
 +        state.touch_active = false;
 +        return;
 +    }
-+    let touches: Vec<(egui::TouchPhase, Pos2)> = raw
-+        .events
-+        .iter()
-+        .filter_map(|event| match event {
-+            Event::Touch { phase, pos, .. } => Some((*phase, *pos)),
-+            _ => None,
-+        })
-+        .collect();
++    let touches: Vec<(TouchId, egui::TouchPhase, Pos2)> = raw.events.iter().filter_map(|event| match event {
++        Event::Touch { id, phase, pos, .. } if pos.x.is_finite() && pos.y.is_finite() => Some((*id, *phase, *pos)),
++        _ => None,
++    }).collect();
++    if state.debug_coordinates {
++        state.diagnostic_raw_touch = touches.last().map(|(_, _, pos)| [pos.x, pos.y]);
++    }
 +    if touches.is_empty() {
 +        return;
 +    }
-+    if touches.iter().any(|(_, pos)| control_zone(*pos, bounds)) {
++    if touches.iter().any(|(_, _, pos)| control_zone(*pos, bounds)) {
 +        return;
 +    }
-+    let mut kept: Vec<Event> =
-+        raw.events.drain(..).filter(|event| !matches!(event, Event::Touch { .. } | Event::PointerMoved(_) | Event::PointerButton { .. })).collect();
++    let mut kept: Vec<Event> = raw.events.drain(..).filter(|event| !matches!(event, Event::Touch { .. } | Event::PointerMoved(_) | Event::PointerButton { .. })).collect();
 +    let mut generated = Vec::new();
 +    let now = raw.time.unwrap_or(0.0);
-+    for (phase, raw_pos) in touches {
++    for (id, phase, raw_pos) in touches {
 +        match phase {
 +            egui::TouchPhase::Start => {
++                state.active_touch_id = Some(id);
 +                state.touch_active = true;
 +                state.touch_moved = false;
 +                state.touch_started = now;
 +                state.last_touch = [raw_pos.x, raw_pos.y];
 +                state.last_activity = now;
 +            }
-+            egui::TouchPhase::Move if state.touch_active => {
++            egui::TouchPhase::Move if state.touch_active && state.active_touch_id == Some(id) => {
 +                let delta = vec2(raw_pos.x - state.last_touch[0], raw_pos.y - state.last_touch[1]);
 +                let distance = delta.length();
 +                let boost = 1.0 + (distance * state.acceleration).min(3.0);
-+                let next = Pos2::new(state.pos[0], state.pos[1]) + delta * state.sensitivity * boost;
-+                let next = clamp_pos(state, next, bounds);
++                let next = clamp_pos(state, Pos2::new(state.pos[0], state.pos[1]) + delta * state.sensitivity * boost, bounds);
 +                state.pos = [next.x, next.y];
 +                state.last_touch = [raw_pos.x, raw_pos.y];
 +                state.touch_moved |= distance > 1.0;
 +                state.last_activity = now;
-+                generated.push(Event::PointerMoved(Pos2::new(state.pos[0], state.pos[1])));
++                generated.push(Event::PointerMoved(next));
 +                if now - state.touch_started > 0.45 && !state.button_down {
 +                    state.button_down = true;
-+                    generated.push(Event::PointerButton {
-+                        pos: Pos2::new(state.pos[0], state.pos[1]),
-+                        button: PointerButton::Primary,
-+                        pressed: true,
-+                        modifiers: Default::default(),
-+                    });
++                    generated.push(Event::PointerButton { pos: next, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
 +                }
 +            }
-+            egui::TouchPhase::End | egui::TouchPhase::Cancel if state.touch_active => {
-+                let pos = Pos2::new(state.pos[0], state.pos[1]);
++            egui::TouchPhase::End | egui::TouchPhase::Cancel if state.touch_active && state.active_touch_id == Some(id) => {
++                let pos = clamp_pos(state, Pos2::new(state.pos[0], state.pos[1]), bounds);
++                state.pos = [pos.x, pos.y];
 +                if state.button_down {
++                    generated.push(Event::PointerMoved(pos));
 +                    generated.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
 +                    state.button_down = false;
 +                } else if !state.touch_moved {
++                    if state.debug_coordinates {
++                        state.diagnostic_injected_click_pos = Some([pos.x, pos.y]);
++                    }
 +                    push_click(&mut generated, pos, PointerButton::Primary);
 +                    state.click_flash_until = now + 0.18;
 +                    state.last_click_time = now;
 +                }
++                state.active_touch_id = None;
 +                state.touch_active = false;
 +                state.last_activity = now;
 +            }
@@ -391,7 +472,6 @@
 +    kept.extend(generated);
 +    raw.events = kept;
 +}
-+
 +pub fn draw(state: &mut VirtualPointerState, ctx: &egui::Context, now: f64) {
 +    if !state.enabled {
 +        return;
@@ -399,11 +479,23 @@
 +    // Keep the native overlay repainting like requestAnimationFrame while enabled.
 +    ctx.request_repaint_after(std::time::Duration::from_millis(16));
 +    let bounds = ctx.input(|i| i.content_rect());
++    if !bounds.is_positive() {
++        return;
++    }
++    let ui_scale = ctx.zoom_factor();
++    sync_viewport(state, bounds, ui_scale);
 +    if state.auto_hide_seconds > 0.0 && now - state.last_activity > state.auto_hide_seconds as f64 {
 +        return;
 +    }
 +    // These are the same screen-space coordinates used by process_input for injected events.
-+    let center = Pos2::new(state.pos[0], state.pos[1]).clamp(bounds.min + vec2(4.0, 4.0), bounds.max - vec2(4.0, 4.0));
++    let center = clamp_pos(state, Pos2::new(state.pos[0], state.pos[1]), bounds);
++    state.pos = [center.x, center.y];
++    if state.debug_coordinates {
++        let content = [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y];
++        let screen = state.diagnostic_screen_rect;
++        let ppp = state.diagnostic_native_pixels_per_point * ctx.zoom_factor();
++        log::debug!(target: "kinora_tp", "frame raw_touch={:?} state_pos=({:.3},{:.3}) draw_center=({:.3},{:.3}) injected_click_pos={:?} content_rect={:?} screen_rect={:?} ui_scale={:.4} pixels_per_point={:.4}", state.diagnostic_raw_touch, state.pos[0], state.pos[1], center.x, center.y, state.diagnostic_injected_click_pos, content, screen, ctx.zoom_factor(), ppp);
++    }
 +    let size = state.size.max(10.0);
 +    let color = Color32::from_rgba_unmultiplied(state.color[0], state.color[1], state.color[2], (state.opacity.clamp(0.0, 1.0) * 255.0) as u8);
 +    let outline = if state.outline { Stroke::new((size * 0.10).max(1.0), Color32::from_black_alpha(220)) } else { Stroke::NONE };
@@ -459,6 +551,35 @@
 +        });
 +    });
 +}
++
++#[cfg(test)]
++mod coordinate_diagnostic_tests {
++    use super::*;
++    fn points_from_pixels(pixels: f32, native_density: f32, ui_scale: f32) -> f32 {
++        pixels / (native_density * ui_scale)
++    }
++
++    #[test]
++    fn touch_point_conversion_reference_scales() {
++        for ui_scale in [0.68, 0.70, 1.0, 1.5] {
++            let result = points_from_pixels(680.0, 2.0, ui_scale);
++            let expected = 680.0 / (2.0 * ui_scale);
++            assert!((result - expected).abs() < f32::EPSILON);
++        }
++    }
++
++    #[test]
++    fn normalized_projection_preserves_position_across_scale_and_orientation() {
++        let old = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 500.0));
++        let new = Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 1000.0));
++        let point = Pos2::new(250.0, 125.0);
++        let normalized = (point - old.min) / old.size();
++        let projected = new.min + normalized * new.size();
++        assert!((projected.x - 125.0).abs() < f32::EPSILON);
++        assert!((projected.y - 250.0).abs() < f32::EPSILON);
++    }
++}
++
 +pub fn settings_ui(ui: &mut Ui, state: &mut VirtualPointerState) {
 +    ui.label("Virtual Pointer");
 +    ui.checkbox(&mut state.enabled, "Enabled");
