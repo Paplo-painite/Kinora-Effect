@@ -152,7 +152,7 @@
          }
 --- /dev/null
 +++ b/crates/ui-egui/src/virtual_pointer.rs
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,507 @@
 +//! Touch-driven virtual mouse pointer for Android and touch-first displays.
 +use egui::{Align2, Color32, Event, FontId, Id, LayerId, Order, PointerButton, Pos2, Rect, Shape, Stroke, TouchId, Ui, pos2, vec2};
 +use serde::{Deserialize, Serialize};
@@ -213,6 +213,12 @@
 +    pub click_flash_until: f64,
 +    #[serde(skip)]
 +    pub pending_button: u8,
++    #[serde(skip)]
++    pub queued_button: u8,
++    #[serde(skip)]
++    pub queued_button_phase: u8,
++    #[serde(skip)]
++    pub queued_button_pos: [f32; 2],
 +    // Temporary diagnostics: populated only when debug_coordinates is enabled.
 +    #[serde(skip)]
 +    pub diagnostic_raw_touch: Option<[f32; 2]>,
@@ -291,6 +297,9 @@
 +            last_click_time: 0.0,
 +            click_flash_until: 0.0,
 +            pending_button: 0,
++            queued_button: 0,
++            queued_button_phase: 0,
++            queued_button_pos: [0.0, 0.0],
 +            diagnostic_raw_touch: None,
 +            diagnostic_injected_click_pos: None,
 +            diagnostic_screen_rect: None,
@@ -383,16 +392,38 @@
 +        state.diagnostic_screen_rect = raw.screen_rect.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
 +        state.diagnostic_native_pixels_per_point = viewport_scale(raw);
 +    }
-+    if state.pending_button != 0 {
-+        let button = if state.pending_button == 2 { PointerButton::Secondary } else { PointerButton::Primary };
-+        let click_pos = clamp_pos(state, Pos2::new(state.pos[0], state.pos[1]), bounds);
-+        state.pos = [click_pos.x, click_pos.y];
-+        if state.debug_coordinates {
-+            state.diagnostic_injected_click_pos = Some([click_pos.x, click_pos.y]);
-+        }
-+        push_click(&mut raw.events, click_pos, button);
++    // L/R is deliberately emitted over three frames: move, press, release.
++    let mut button_events = Vec::new();
++    if state.queued_button_phase == 0 && state.pending_button != 0 {
++        state.queued_button = state.pending_button;
 +        state.pending_button = 0;
-+        state.click_flash_until = raw.time.unwrap_or(0.0) + 0.18;
++        let click_pos = clamp_pos(state, Pos2::new(state.pos[0], state.pos[1]), bounds);
++        state.queued_button_pos = [click_pos.x, click_pos.y];
++        state.queued_button_phase = 1;
++    }
++    if state.queued_button_phase != 0 {
++        let pos = Pos2::new(state.queued_button_pos[0], state.queued_button_pos[1]);
++        let button = if state.queued_button == 2 { PointerButton::Secondary } else { PointerButton::Primary };
++        match state.queued_button_phase {
++            1 => {
++                button_events.push(Event::PointerMoved(pos));
++                state.queued_button_phase = 2;
++            }
++            2 => {
++                button_events.push(Event::PointerButton { pos, button, pressed: true, modifiers: Default::default() });
++                state.queued_button_phase = 3;
++            }
++            3 => {
++                button_events.push(Event::PointerButton { pos, button, pressed: false, modifiers: Default::default() });
++                state.queued_button_phase = 0;
++                state.queued_button = 0;
++                state.click_flash_until = raw.time.unwrap_or(0.0) + 0.18;
++            }
++            _ => state.queued_button_phase = 0,
++        }
++        if state.debug_coordinates {
++            state.diagnostic_injected_click_pos = Some([pos.x, pos.y]);
++        }
 +    }
 +    let touch_ids: Vec<TouchId> = raw.events.iter().filter_map(|event| match event {
 +        Event::Touch { id, .. } => Some(*id),
@@ -404,6 +435,7 @@
 +    if touch_ids.len() > 1 {
 +        state.active_touch_id = None;
 +        state.touch_active = false;
++        raw.events.extend(button_events);
 +        return;
 +    }
 +    let touches: Vec<(TouchId, egui::TouchPhase, Pos2)> = raw.events.iter().filter_map(|event| match event {
@@ -414,13 +446,15 @@
 +        state.diagnostic_raw_touch = touches.last().map(|(_, _, pos)| [pos.x, pos.y]);
 +    }
 +    if touches.is_empty() {
++        raw.events.extend(button_events);
 +        return;
 +    }
 +    if touches.iter().any(|(_, _, pos)| control_zone(*pos, bounds)) {
++        raw.events.extend(button_events);
 +        return;
 +    }
 +    let mut kept: Vec<Event> = raw.events.drain(..).filter(|event| !matches!(event, Event::Touch { .. } | Event::PointerMoved(_) | Event::PointerButton { .. })).collect();
-+    let mut generated = Vec::new();
++    let mut generated = button_events;
 +    let now = raw.time.unwrap_or(0.0);
 +    for (id, phase, raw_pos) in touches {
 +        match phase {
@@ -566,6 +600,23 @@
 +            let expected = 680.0 / (2.0 * ui_scale);
 +            assert!((result - expected).abs() < f32::EPSILON);
 +        }
++    }
++
++    #[test]
++    fn lr_secondary_is_emitted_as_move_press_release() {
++        let mut state = VirtualPointerState::default();
++        state.enabled = true;
++        state.pending_button = 2;
++        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 300.0));
++        let mut frames = Vec::new();
++        for _ in 0..3 {
++            let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
++            process_input(&mut state, &mut raw);
++            frames.push(raw.events);
++        }
++        assert!(matches!(frames[0].iter().find(|event| matches!(event, Event::PointerMoved(_))), Some(Event::PointerMoved(_))));
++        assert!(frames[1].iter().any(|event| matches!(event, Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. })));
++        assert!(frames[2].iter().any(|event| matches!(event, Event::PointerButton { button: PointerButton::Secondary, pressed: false, .. })));
 +    }
 +
 +    #[test]
