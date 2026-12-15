@@ -4,7 +4,12 @@ on:
   push:
     branches:
       - 'feature/**'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      requested_ref:
+        description: 'Source ref to build (informational)'
+        required: false
+        type: string
 
 permissions:
   contents: read
