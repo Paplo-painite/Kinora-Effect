@@ -152,7 +152,7 @@
          }
 --- /dev/null
 +++ b/crates/ui-egui/src/virtual_pointer.rs
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,530 @@
 +//! Touch-driven virtual mouse pointer for Android and touch-first displays.
 +use egui::{Align2, Color32, Context, Event, FontId, Id, LayerId, Order, PointerButton, Pos2, Rect, Shape, Stroke, TouchId, Ui, pos2, vec2};
 +use serde::{Deserialize, Serialize};
@@ -179,6 +179,8 @@
 +    pub magnifier: bool,
 +    #[serde(default)]
 +    pub magnifier_on_move_only: bool,
++    #[serde(default)]
++    pub snap_to_target: bool,
 +    #[serde(default = "default_magnification")]
 +    pub magnification: f32,
 +    #[serde(default = "default_haptic")]
@@ -290,6 +292,7 @@
 +            acceleration: default_acceleration(),
 +            magnifier: false,
 +            magnifier_on_move_only: false,
++            snap_to_target: false,
 +            magnification: default_magnification(),
 +            haptic: default_haptic(),
 +            auto_hide_seconds: default_auto_hide(),
@@ -336,6 +339,16 @@
 +        "grab" => egui::CursorIcon::Grab,
 +        _ => egui::CursorIcon::Default,
 +    }
++}
++
++fn snap_near(pos: Pos2, candidate: Option<Pos2>, threshold: f32) -> Pos2 {
++    candidate.filter(|p| p.x.is_finite() && p.y.is_finite() && (*p - pos).length() <= threshold).unwrap_or(pos)
++}
++
++fn click_position(state: &VirtualPointerState, ctx: &Context, pos: Pos2) -> Pos2 {
++    if !state.snap_to_target { return pos; }
++    let candidate = ctx.input(|i| i.pointer.hover_pos());
++    snap_near(pos, candidate, 24.0)
 +}
 +
 +fn control_zone(pos: Pos2, bounds: Rect) -> bool {
@@ -423,14 +436,14 @@
 +    let tp: Vec<_>=touches.iter().filter(|(_,_,_,v)|*v).copied().collect();
 +    if tp.iter().any(|(_,_,p,_)|control_zone(*p,bounds)) { raw.events.extend(lifecycle); return; }
 +    let mut generated=lifecycle; let now=raw.time.unwrap_or(0.0);
-+    if state.queued_button_phase==0 { if state.pending_button!=0 { state.queued_button=state.pending_button; state.pending_button=0; state.queued_button_mode=if state.queued_button==1&&state.drag_lock {if state.drag_locked{3}else{2}}else{1}; let p=clamp_pos(state,Pos2::new(state.pos[0],state.pos[1]),bounds); state.queued_button_pos=[p.x,p.y]; state.queued_button_phase=1; } else if state.queued_button_repeats>0 { state.queued_button=1; state.queued_button_mode=1; state.queued_button_repeats-=1; state.queued_button_pos=state.last_tap_pos; state.queued_button_phase=1; } }
++    if state.queued_button_phase==0 { if state.pending_button!=0 { state.queued_button=state.pending_button; state.pending_button=0; state.queued_button_mode=if state.queued_button==1&&state.drag_lock {if state.drag_locked{3}else{2}}else{1}; let p=click_position(state,ctx,clamp_pos(state,Pos2::new(state.pos[0],state.pos[1]),bounds)); state.pos=[p.x,p.y]; state.queued_button_pos=[p.x,p.y]; state.queued_button_phase=1; } else if state.queued_button_repeats>0 { state.queued_button=1; state.queued_button_mode=1; state.queued_button_repeats-=1; state.queued_button_pos=state.last_tap_pos; state.queued_button_phase=1; } }
 +    if state.queued_button_phase!=0 { let p=Pos2::new(state.queued_button_pos[0],state.queued_button_pos[1]); let b=if state.queued_button==2{PointerButton::Secondary}else{PointerButton::Primary}; match state.queued_button_phase { 1=>{generated.push(Event::PointerMoved(p));state.queued_button_phase=2}, 2 if state.queued_button_mode==3=>{generated.push(Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:false,modifiers:Default::default()});state.drag_locked=false;state.queued_button_phase=0;state.queued_button=0;state.queued_button_mode=0}, 2=>{generated.push(Event::PointerButton{pos:p,button:b,pressed:true,modifiers:Default::default()});if state.queued_button_mode==2{state.drag_locked=true;state.queued_button_phase=0;state.queued_button=0;state.queued_button_mode=0}else{state.queued_button_phase=3}}, 3=>{generated.push(Event::PointerButton{pos:p,button:b,pressed:false,modifiers:Default::default()});state.queued_button_phase=0;state.queued_button=0;state.queued_button_mode=0;state.click_flash_until=now+0.18}, _=>{} } }
 +    let tpids:Vec<_>=tp.iter().map(|(i,_,_,_)|*i).collect();
 +    let mut kept:Vec<Event>=raw.events.drain(..).filter(|e|match e{Event::Touch{id,..}=>!tpids.contains(id),Event::PointerMoved(_)|Event::PointerButton{..}=>false,_=>true}).collect();
 +    for (id,phase,rp,_) in tp { match phase {
 +        egui::TouchPhase::Start=>{state.active_touch_id=Some(id);state.touch_active=true;state.touch_moved=false;state.touch_started=now;state.last_touch=[rp.x,rp.y];state.last_activity=now},
 +        egui::TouchPhase::Move if state.touch_active&&state.active_touch_id==Some(id)=>{let d=vec2(rp.x-state.last_touch[0],rp.y-state.last_touch[1]);let n=d.length();let boost=1.0+(n*state.acceleration).min(3.0);let p=clamp_pos(state,Pos2::new(state.pos[0],state.pos[1])+d*state.sensitivity*boost,bounds);state.pos=[p.x,p.y];state.last_touch=[rp.x,rp.y];state.touch_moved|=n>1.0;state.last_activity=now;generated.push(Event::PointerMoved(p));if now-state.touch_started>0.45&&!state.button_down{generated.push(Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:true,modifiers:Default::default()});state.button_down=true;if state.drag_lock{state.drag_locked=true;state.button_down=false}}},
-+        egui::TouchPhase::End|egui::TouchPhase::Cancel if state.touch_active&&state.active_touch_id==Some(id)=>{let p=clamp_pos(state,Pos2::new(state.pos[0],state.pos[1]),bounds);state.pos=[p.x,p.y];if state.button_down{generated.push(Event::PointerMoved(p));generated.push(Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:false,modifiers:Default::default()});state.button_down=false}else if phase==egui::TouchPhase::End&&!state.drag_locked&&!state.touch_moved{let dbl=now>=state.last_click_time&&now-state.last_click_time<=0.30&&(p-Pos2::new(state.last_tap_pos[0],state.last_tap_pos[1])).length()<=12.0;if state.queued_button_phase==0&&!dbl{state.queued_button=1;state.queued_button_mode=1;state.queued_button_pos=[p.x,p.y];state.queued_button_phase=1}else{state.queued_button_repeats=state.queued_button_repeats.saturating_add(1)}state.last_click_time=now;state.last_tap_pos=[p.x,p.y]}state.touch_routes.retain(|(i,_)|*i!=id);state.active_touch_id=None;state.touch_active=false;state.last_activity=now}, _=>{} } }
++        egui::TouchPhase::End|egui::TouchPhase::Cancel if state.touch_active&&state.active_touch_id==Some(id)=>{let p=click_position(state,ctx,clamp_pos(state,Pos2::new(state.pos[0],state.pos[1]),bounds));state.pos=[p.x,p.y];if state.button_down{generated.push(Event::PointerMoved(p));generated.push(Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:false,modifiers:Default::default()});state.button_down=false}else if phase==egui::TouchPhase::End&&!state.drag_locked&&!state.touch_moved{let dbl=now>=state.last_click_time&&now-state.last_click_time<=0.30&&(p-Pos2::new(state.last_tap_pos[0],state.last_tap_pos[1])).length()<=12.0;if state.queued_button_phase==0&&!dbl{state.queued_button=1;state.queued_button_mode=1;state.queued_button_pos=[p.x,p.y];state.queued_button_phase=1}else{state.queued_button_repeats=state.queued_button_repeats.saturating_add(1)}state.last_click_time=now;state.last_tap_pos=[p.x,p.y]}state.touch_routes.retain(|(i,_)|*i!=id);state.active_touch_id=None;state.touch_active=false;state.last_activity=now}, _=>{} } }
 +    kept.extend(generated); raw.events=kept;
 +}
 +pub fn draw(state: &mut VirtualPointerState, ctx: &egui::Context, now: f64) {
@@ -458,7 +471,8 @@
 +        log::debug!(target: "kinora_tp", "frame raw_touch={:?} state_pos=({:.3},{:.3}) draw_center=({:.3},{:.3}) injected_click_pos={:?} content_rect={:?} screen_rect={:?} ui_scale={:.4} pixels_per_point={:.4}", state.diagnostic_raw_touch, state.pos[0], state.pos[1], center.x, center.y, state.diagnostic_injected_click_pos, content, screen, ctx.zoom_factor(), ppp);
 +    }
 +    let size = state.size.max(10.0);
-+    let color = Color32::from_rgba_unmultiplied(state.color[0], state.color[1], state.color[2], (state.opacity.clamp(0.0, 1.0) * 255.0) as u8);
++    let pointer_alpha = if state.magnifier { 110 } else { 255 };
++    let color = Color32::from_rgba_unmultiplied(state.color[0], state.color[1], state.color[2], ((state.opacity.clamp(0.0, 1.0) * 255.0) as u16 * pointer_alpha / 255) as u8);
 +    let outline = if state.outline { Stroke::new((size * 0.10).max(1.0), Color32::from_black_alpha(220)) } else { Stroke::NONE };
 +    // Draw outside every panel/zoom container. No Area transform can move this layer to (0, 0).
 +    let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("virtual-pointer-overlay")));
@@ -482,11 +496,12 @@
 +    if lens_active {
 +        let lens_radius = (size * 2.2 * state.magnification.clamp(1.1, 3.0)).clamp(34.0, 110.0);
 +        // Glass treatment and reticle; the actual click point remains exactly at `center`.
-+        p.circle_filled(center, lens_radius, Color32::from_black_alpha(34));
++        p.circle_filled(center, lens_radius, Color32::from_black_alpha(10));
 +        p.circle_stroke(center, lens_radius, Stroke::new(3.0, Color32::from_white_alpha(230)));
 +        p.circle_stroke(center, lens_radius - 5.0, Stroke::new(1.0, color));
 +        p.line_segment([pos2(center.x - 8.0, center.y), pos2(center.x + 8.0, center.y)], Stroke::new(1.0, color));
 +        p.line_segment([pos2(center.x, center.y - 8.0), pos2(center.x, center.y + 8.0)], Stroke::new(1.0, color));
++        p.circle_stroke(center, 5.0, Stroke::new(1.0, Color32::from_white_alpha(220)));
 +        let label = format!("{:.1}x", state.magnification.clamp(1.1, 3.0));
 +        p.text(pos2(center.x + lens_radius - 4.0, center.y - lens_radius + 4.0), Align2::RIGHT_TOP, label, FontId::monospace(11.0), Color32::WHITE);
 +    }
@@ -623,6 +638,14 @@
 +        assert!(tp_route_at_start(Some(r).filter(|r| r.is_positive()), pos2(1.0,1.0)));
 +    }
 +    #[test]
++    fn snap_only_selects_a_nearby_finite_candidate() {
++        let p = pos2(100.0, 100.0);
++        assert_eq!(snap_near(p, Some(pos2(110.0, 100.0)), 24.0), pos2(110.0, 100.0));
++        assert_eq!(snap_near(p, Some(pos2(130.0, 100.0)), 24.0), p);
++        assert_eq!(snap_near(p, None, 24.0), p);
++    }
++
++    #[test]
 +    fn cancel_cleanup_and_empty_touch_frame() {
 +        let mut s = VirtualPointerState::default();
 +        clear_touch_routes(&mut s);
@@ -654,6 +677,7 @@
 +    ui.add(egui::Slider::new(&mut state.auto_hide_seconds, 0.0..=20.0).text("Auto-hide (0 = off)"));
 +    ui.checkbox(&mut state.left_handed, "Left-handed buttons");
 +    ui.checkbox(&mut state.keep_in_bounds, "Keep in screen bounds");
++    ui.checkbox(&mut state.snap_to_target, "Snap near target (24 px)");
 +    ui.checkbox(&mut state.drag_lock, "Drag lock");
 +    if ui.button("Reset defaults").clicked() {
 +        *state = VirtualPointerState::default();
