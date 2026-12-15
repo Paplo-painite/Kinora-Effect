@@ -37,18 +37,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager --licenses >/dev/null <<'EOF'
-y
-y
-y
-y
-y
-y
-y
-y
-y
-y
-EOF
+          yes | sdkmanager --licenses >/dev/null || true
           sdkmanager \
             'platform-tools' \
             'platforms;android-35' \
