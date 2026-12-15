@@ -1,0 +1,13 @@
+name: Actions Probe
+
+"on":
+  push:
+    branches:
+      - 'feature/**'
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print hello
+        run: echo hello
